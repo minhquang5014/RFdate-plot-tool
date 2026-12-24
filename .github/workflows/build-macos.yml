@@ -1,0 +1,70 @@
+name: Build macOS app
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest      # Apple silicon (M1/M2/M3...)
+            arch: arm64
+          - runner: macos-15-intel    # Intel Macs
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install matplotlib tkinterdnd2 pyinstaller
+
+      - name: Check the sources import
+        run: python -c "import tkinter, rf_plot, rf_plot_mpl, rfdate_plot_gui; print('Tk', tkinter.TkVersion)"
+
+      - name: Build RFdate Plot.app
+        run: |
+          pyinstaller --noconfirm --clean --windowed \
+            --name "RFdate Plot" \
+            --osx-bundle-identifier com.rfdate.plot \
+            --collect-all tkinterdnd2 \
+            rfdate_plot_gui.py
+
+      - name: Check the app starts
+        run: |
+          "dist/RFdate Plot.app/Contents/MacOS/RFdate Plot" &
+          sleep 15
+          kill -0 $! && echo "app running" && kill $!
+
+      - name: Zip
+        run: ditto -c -k --keepParent "dist/RFdate Plot.app" "RFdate-Plot-macOS-${{ matrix.arch }}.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RFdate-Plot-macOS-${{ matrix.arch }}
+          path: RFdate-Plot-macOS-${{ matrix.arch }}.zip
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.zip

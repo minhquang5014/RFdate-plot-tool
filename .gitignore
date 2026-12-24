@@ -1,0 +1,9 @@
+# Only the Python sources and the build workflow go to the repository:
+# RF data, logs, plots, wifi_targets.csv and local scripts stay on this machine.
+*
+!*.py
+!.gitignore
+!.github/
+!.github/workflows/
+!.github/workflows/*.yml
+__pycache__/
