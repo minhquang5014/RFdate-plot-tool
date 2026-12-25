@@ -36,6 +36,9 @@ SERIES = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a
 POWER_CMAP = LinearSegmentedColormap.from_list("power", ["#84b9f3", "#257de0", "#0e3d7e"])
 READING = {"avg": "average", "max": "worst packet"}
 LIMIT = dict(color=INK, lw=1.5, ls=(0, (5, 3)))
+# Tx power spec (IQfact POWER_DBM_AVG / POWER_AVERAGE_FULL_PACKET): target +/- rf_plot.POWER_TOL, drawn faint.
+POWER_SPEC = dict(color=INK2, lw=1, ls=(0, (4, 3)), alpha=0.6)
+POWER_SPEC_LABEL = f"Target ± {rf_plot.POWER_TOL:g} dB (IQfact power limit)"
 # Identify failure: ring the points over the limit. Off, the charts are plain (lines and limits only).
 MARK_FAILS = False
 
@@ -466,8 +469,9 @@ def tx_groups(sections):
 
 
 def tx_power_figure(kind, name, tests, fig=None):
-    """Measured power against target power, or against the swept setting when the file has no
-    varying target, with one line per frequency."""
+    """Measured power against the swept setting (or against target power when a line sweeps the target),
+    one line per frequency (and PA mode when the rate runs in several). Each line's power spec,
+    target +/- POWER_TOL, is drawn faint in the line's colour."""
     tests = [t for t in tests if t["power"] is not None]
     if not tests:
         return None
@@ -475,32 +479,48 @@ def tx_power_figure(kind, name, tests, fig=None):
         fig = new_figure(figsize=(12, 6.5), layout="constrained")
     fig.clear()
     ax = fig.subplots()
+    split_pa = len({t["pv"][0] for t in tests}) > 1  # e.g. HE160-MCS11 at MID (14 dBm) and LOW (-10 dBm)
     lines = {}
     for t in tests:
-        lines.setdefault((t["freq"], t["line"]), []).append(t)
+        lines.setdefault((t["freq"], t["line"], t["pv"][0] if split_pa else ""), []).append(t)
     use_target = all(len({t["target"] for t in ts}) > 1 and None not in {t["target"] for t in ts}
                      for ts in lines.values())
     colors = SERIES[:len(lines)] if len(lines) <= len(SERIES) else [POWER_CMAP(i / (len(lines) - 1)) for i in range(len(lines))]
-    for ((freq, line), ts), color in zip(sorted(lines.items(), key=lambda kv: (kv[0][0] or 0, kv[0][1])), colors):
+    tol, spec = rf_plot.POWER_TOL, False
+    for ((freq, line, pa), ts), color in zip(sorted(lines.items(), key=lambda kv: (kv[0][0] or 0, kv[0][1], kv[0][2])),
+                                              colors):
         xs = [t["target"] if use_target else t["sweep"] for t in ts]
         pts = sorted((x, t["power"]) for x, t in zip(xs, ts) if x is not None)
-        label = f"{freq:g} MHz" + (f" · {line}" if line else "")
+        targets = {t["target"] for t in ts if t.get("target") is not None}
+        label = f"{freq:g} MHz" + (f" · {line}" if line else "") + (f" · {pa}" if pa else "")
+        if len(targets) == 1 and not use_target:
+            label += f" (target {next(iter(targets)):g} dBm)"
         ax.plot(*zip(*pts), "-o", color=color, lw=2, ms=6, mec="white", mew=0.8, label=label)
+        if len(targets) == 1 and not use_target:  # the spec band at this line's target
+            tgt = targets.pop()
+            for d in (-tol, tol):
+                ax.axhline(tgt + d, **{**POWER_SPEC, "color": color})
+            spec = True
     if use_target:
         lo = min(t["target"] for t in tests)
         hi = max(t["target"] for t in tests)
         ax.plot([lo, hi], [lo, hi], color=INK2, lw=1, ls=(0, (2, 3)), label="Measured = target")
+        for d in (-tol, tol):
+            ax.plot([lo, hi], [lo + d, hi + d], **POWER_SPEC)
+        spec = True
         ax.set_xlabel("Target power (dBm)")
     elif kind == "bt":
         ax.set_xlabel("Backoff (dB)  (power rises to the right)")
         ax.invert_xaxis()
     else:
         ax.set_xlabel("Analog gain index")
+    if spec:
+        ax.plot([], [], label=POWER_SPEC_LABEL, **POWER_SPEC)
     ax.grid(True, axis="x")
     ax.set_ylabel("Measured average power (dBm)")
     title = "BT Tx power" if kind == "bt" else "Wi-Fi Tx power"
     ax.set_title(f"{title} · {name}")
-    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.12), ncol=min(len(lines) + use_target, 4))
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.12), ncol=min(len(lines) + use_target + spec, 3))
     return fig
 
 
@@ -892,13 +912,15 @@ def sweep_figure(kind, files, fig=None, band=None):
     keys = pivot_keys(items, inner_desc=(kind == "wifi"), pa_first=True)
     index = {k: i for i, k in enumerate(keys)}
     n = len(keys)
-    series = []
+    series, target = [], {}
     for label, tests in files:
         ys = [math.nan] * n
         for t in tests:
             k = t["pv"] + (t["sweep"],) if use(t) else None
             if k in index:
                 ys[index[k]] = t["power"]
+                if t.get("target") is not None:
+                    target.setdefault(t["pv"], t["target"])
         series.append((label, ys))
 
     width = min(22.0, max(10.0, 4 + 0.055 * n))
@@ -927,6 +949,13 @@ def sweep_figure(kind, files, fig=None, band=None):
     else:
         for (label, ys), color in zip(series, SERIES):
             ax.plot(xs, ys, color=color, lw=2.25, label=label, solid_joinstyle="round")
+    # Power spec of each block: target +/- POWER_TOL across the block (the sweep crosses it at target).
+    first = True
+    for pv, tgt in target.items():
+        span = [i for i, key in enumerate(keys) if key[:4] == pv]
+        ax.hlines([tgt - rf_plot.POWER_TOL, tgt + rf_plot.POWER_TOL], span[0] - 0.5, span[-1] + 0.5, zorder=1,
+                  label=POWER_SPEC_LABEL if first else None, **POWER_SPEC)
+        first = False
     ax.set_ylabel("Power (dBm)")
     ax.set_xlim(-0.5, n - 0.5)
     what = "BT" if kind == "bt" else "WiFi"
