@@ -4,7 +4,6 @@ Tx power and EVM, and PER sweeps from Rx runs, and recover their limits. Standar
 """
 import csv
 import re
-import shutil
 import statistics
 import sys
 import xml.etree.ElementTree as ET
@@ -37,7 +36,6 @@ BT_ACP_SPEC["2DH5"] = BT_ACP_SPEC["3DH5"]
 # Spec holds at the target power; IQfact accepts the power within +-1.5 dB of it. Tests swept higher
 # than target + POWER_TOL are shown but not judged.
 POWER_TOL = 1.5
-ACP_SPECS = ("iqfact", "file")
 
 # Wi-Fi exports carry no target power, so the targets come from this table (band, rate as HT20-MCS7,
 # PA mode or blank for any, target_dBm). IQfact judges Wi-Fi like BT (TX_MULTI_VERIFICATION: power within

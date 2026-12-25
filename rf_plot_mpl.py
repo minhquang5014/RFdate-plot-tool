@@ -24,8 +24,8 @@ from pathlib import Path
 import matplotlib
 
 import matplotlib.pyplot as plt
-from matplotlib.cm import ScalarMappable
-from matplotlib.colors import LinearSegmentedColormap, Normalize
+from matplotlib.figure import Figure
+from matplotlib.colors import LinearSegmentedColormap
 from matplotlib.patches import Patch
 from matplotlib.ticker import MultipleLocator
 
@@ -36,6 +36,8 @@ SERIES = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a
 POWER_CMAP = LinearSegmentedColormap.from_list("power", ["#84b9f3", "#257de0", "#0e3d7e"])
 READING = {"avg": "average", "max": "worst packet"}
 LIMIT = dict(color=INK, lw=1.5, ls=(0, (5, 3)))
+# Identify failure: ring the points over the limit. Off, the charts are plain (lines and limits only).
+MARK_FAILS = False
 
 plt.rcParams.update({
     "font.size": 10, "axes.titlesize": 12, "axes.titleweight": "bold", "axes.titlelocation": "left",
@@ -45,6 +47,11 @@ plt.rcParams.update({
     "legend.frameon": False, "figure.max_open_warning": 0,
 })
 
+
+def new_figure(figsize=(12, 6.5), **kw):
+    """A plain Figure, never a pyplot window: safe in the Save-all worker thread, and freed once
+    nothing references it (pyplot figures stay alive until plt.close, which leaked on every save)."""
+    return Figure(figsize=figsize, **kw)
 
 def worst(test, k):
     vals = [m for m in test["m"][k]["margin"] if m is not None]
@@ -99,127 +106,6 @@ def style_offset_axis(ax, kind):
     ax.xaxis.set_major_locator(MultipleLocator(2) if kind == "bt" else MultipleLocator(5))
 
 
-def draw_sweep(ax, kind, tests, k, norm):
-    top = tests[-1]
-    if kind == "bt":
-        for t in tests:
-            m = t["m"][k]
-            ax.plot(m["x"], [float("nan") if y is None else y for y in m["y"]],
-                    color=POWER_CMAP(norm(t["power"])), lw=1.5)
-        bt_limit(ax, top["m"][k], f"Limit (at {top['power']:.1f} dBm)")
-        ax.set_ylabel("Power in 1 MHz (dBm)")
-    else:
-        # In dBr one mask fits every power level.
-        usable = [t for t in tests if t["m"][k]["ref"] is not None]
-        failed = False
-        for t in usable:
-            m = t["m"][k]
-            y = [v - m["ref"] for v in m["y"]]
-            ax.scatter(m["x"], y, s=38, color=POWER_CMAP(norm(t["power"])), edgecolor="white",
-                       linewidth=0.8, zorder=3)
-            bad = [(a, b) for a, b, g in zip(m["x"], y, m["margin"]) if g < 0]
-            if bad:
-                ax.scatter(*zip(*bad), s=75, facecolor="none", edgecolor=RED, linewidth=1.5, zorder=5,
-                           label=None if failed else "Over the limit")
-                failed = True
-        if usable:
-            m = usable[-1]["m"][k]
-            ax.plot([p[0] for p in m["mask"]], [p[1] - m["ref"] for p in m["mask"]],
-                    label="Mask", zorder=4, **LIMIT)
-        ax.set_ylabel("Level relative to mask 0 dBr (dB)")
-    ax.margins(y=0.08)
-    style_offset_axis(ax, kind)
-    ax.legend(loc="upper right")
-
-
-def draw_trend(ax, tests, k):
-    ts = [t for t in tests if worst(t, k) is not None]
-    pts = [(t["power"], worst(t, k)) for t in ts]
-    ax.axhline(0, label="Limit (0 dB margin)", **LIMIT)
-    targets = sorted({t["target"] for t in ts if t.get("target") is not None})
-    if len(targets) == 1:  # the spec holds at the target power; past target + tolerance is not judged
-        edge = targets[0] + rf_plot.POWER_TOL
-        ax.axvspan(edge, max(p[0] for p in pts) + 1, color="#efefed", zorder=0,
-                   label=f"Above target {targets[0]:g} dBm + {rf_plot.POWER_TOL:g} dB (not judged)")
-        ax.axvline(targets[0], color=INK2, lw=1, ls=":", zorder=1)
-    if pts:
-        ax.plot(*zip(*pts), color=BLUE, lw=2, zorder=3)
-        good = [(t["power"], worst(t, k)) for t in ts if worst(t, k) >= 0]
-        bad = [(t["power"], worst(t, k)) for t in ts if failed(t, k)]
-        info = [(t["power"], worst(t, k)) for t in ts if worst(t, k) < 0 and not failed(t, k)]
-        if good:
-            ax.scatter(*zip(*good), s=45, color=BLUE, edgecolor="white", zorder=4, label="Pass")
-        if info:
-            ax.scatter(*zip(*info), s=45, facecolor="white", edgecolor=INK2, lw=1.4, zorder=4,
-                       label="Over the limit above target (not judged)")
-        if bad:
-            ax.scatter(*zip(*bad), s=50, color=RED, marker="X", edgecolor="white", zorder=4, label="Fail")
-    ax.set_xlabel("Measured average power (dBm)")
-    ax.set_ylabel("Worst margin (dB)")
-    ax.set_title("Worst margin against output power")
-    ax.margins(y=0.12)
-    ax.legend(loc="best")
-
-
-def config_figure(kind, name, tests, k, fig=None):
-    """Sweep and margin trend for one config. Draws into fig when given (it is cleared)."""
-    tests = sorted((t for t in tests if t["power"] is not None), key=lambda t: t["power"])
-    if not tests:
-        return None
-    if fig is None:
-        fig = plt.figure(figsize=(12, 9), layout="constrained")
-    fig.clear()
-    a, b = fig.subplots(2, 1, height_ratios=[1.6, 1])
-    norm = Normalize(tests[0]["power"], tests[-1]["power"])
-    title = "Bluetooth ACP" if kind == "bt" else "Wi-Fi spectrum mask"
-    fig.suptitle(f"{title} · {name}", x=0.01, ha="left", fontsize=14, fontweight="bold")
-    draw_sweep(a, kind, tests, k, norm)
-    detail = "" if kind == "bt" else ", worst point in each mask segment"
-    a.set_title(f"Power sweep, {len(tests)} tests, {READING[k]} reading{detail}")
-    fig.colorbar(ScalarMappable(norm, POWER_CMAP), ax=a, label="Average power (dBm)", pad=0.01)
-    draw_trend(b, tests, k)
-    return fig
-
-
-def test_figure(kind, name, t, k, fig=None):
-    """One test against its limit. Draws into fig when given (it is cleared)."""
-    m = t["m"][k]
-    if fig is None:
-        fig = plt.figure(figsize=(12, 5.5), layout="constrained")
-    fig.clear()
-    ax = fig.subplots()
-    bad = [g is not None and g < 0 for g in m["margin"]]
-    colors = [RED if b else BLUE for b in bad]
-    if kind == "bt":
-        pts = [(x, y, c) for x, y, c in zip(m["x"], m["y"], colors) if y is not None]
-        floor = min([p[1] for p in pts] + [v for v in m["limit"] if v is not None]) - 8
-        ax.bar([p[0] for p in pts], [p[1] - floor for p in pts], bottom=floor, width=0.7,
-               color=[p[2] for p in pts])
-        ax.set_ylim(bottom=floor)
-        bt_limit(ax, m, "Limit")
-        ax.set_ylabel("Power in 1 MHz (dBm)")
-        title, sweep, lift = "Bluetooth ACP", "backoff {:g} dB", 2
-    else:
-        ax.vlines(m["x"], m["y"], m["limit"], color=colors, lw=1)
-        ax.scatter(m["x"], m["y"], s=60, color=colors, edgecolor="white", zorder=3,
-                   label="Worst point in each mask segment")
-        if m["mask"]:
-            ax.plot(*zip(*m["mask"]), label=f"Mask (0 dBr = {m['ref']:.1f} dBm)", **LIMIT)
-        ax.set_ylabel("Level (dBm)")
-        title, sweep, lift = "Wi-Fi spectrum mask", "gain index {:g}", 2.2
-    over = [(x, y + lift) for x, y, b in zip(m["x"], m["y"], bad) if b]
-    if over:
-        ax.scatter(*zip(*over), marker="x", s=35, color=RED, label="Over the limit", zorder=5)
-    style_offset_axis(ax, kind)
-    parts = [sweep.format(t["sweep"])] if t["sweep"] is not None else []
-    if t["power"] is not None:
-        parts.append(f"{t['power']:.2f} dBm")
-    parts += [f"{READING[k]} reading", verdict(t, k)]
-    ax.set_title(f"{title} · {name}\n" + ", ".join(parts))
-    ax.legend(loc="upper right")
-    return fig
-
-
 def acp_steps(units):
     """Line up the power steps of one BT config across units.
     units: [(label, tests)] of the same config. Steps are matched on the RFDate setting behind each
@@ -250,7 +136,7 @@ def acp_power_figure(name, step, k="avg", fig=None, ylim=None, index=None):
     Red rings: over the limit where the spec holds. Grey rings: over it, but the power is above
     target + POWER_TOL, where the spec does not apply."""
     if fig is None:
-        fig = plt.figure(figsize=(11, 6), layout="constrained")
+        fig = new_figure(figsize=(11, 6), layout="constrained")
     fig.clear()
     ax = fig.subplots()
     shown = [(label, t) for label, t in step if t is not None]
@@ -276,7 +162,7 @@ def acp_power_figure(name, step, k="avg", fig=None, ylim=None, index=None):
         ax.plot([p[0] for p in pts], [p[1] for p in pts], color=color, lw=2, marker="o", ms=4, zorder=3,
                 label=(f"{label}: " if many else "") + f"{t['power']:.1f} dBm{note}")
         bad = [(x, y) for x, y, g in pts if g is not None and g < 0]
-        if bad:
+        if bad and MARK_FAILS:
             judged = t.get("judged", True)
             ax.scatter(*zip(*bad), s=110, facecolor="none", edgecolor=RED if judged else "#9a9a9a", lw=1.6,
                        zorder=4, label=None if (fail_lab if judged else info_lab) else
@@ -345,8 +231,9 @@ def _acp_crowd(ax, name, step, shown, k, ylim, index):
         crowd_line(ax, [p[0] for p in pts], [p[1] for p in pts], True, style=style,
                    label=f"{lab}: {t['power']:.1f} dBm, worst margin {worst(t, k):+.1f} dB")
         bad = [(x, y) for x, y, g in pts if g is not None and g < 0]
-        ax.scatter(*zip(*bad), s=110, facecolor="none", edgecolor=INK, lw=1.6, zorder=4)
-    if bad_units:
+        if MARK_FAILS:
+            ax.scatter(*zip(*bad), s=110, facecolor="none", edgecolor=INK, lw=1.6, zorder=4)
+    if bad_units and MARK_FAILS:
         ax.scatter([], [], s=110, facecolor="none", edgecolor=INK, lw=1.6, label="Over the limit")
     style_offset_axis(ax, "bt")
     ax.set_ylabel("ACP in 1 MHz (dBm)")
@@ -363,13 +250,15 @@ def _acp_crowd(ax, name, step, shown, k, ylim, index):
 
 
 def acp_at_target(units):
-    """The power step nearest the target (taken on the first unit), with every unit's test at that step."""
+    """The power step nearest the target, with every unit's test at that step. The step is picked on the
+    median power of the units, so one dead or weak unit (power far off) cannot pull it to the wrong step."""
     steps = acp_steps(units)
-    ref = [(i, t) for i, st in enumerate(steps) for lab, t in st[:1] if t is not None]
-    if not ref:
+    med = [(i, statistics.median(t["power"] for _, t in st if t is not None and t["power"] is not None))
+           for i, st in enumerate(steps) if any(t is not None and t["power"] is not None for _, t in st)]
+    if not med:
         return None
-    tgt = ref[0][1].get("target")
-    i = min(ref, key=lambda r: abs(r[1]["power"] - tgt))[0] if tgt is not None else 0
+    tgt = next((t.get("target") for st in steps for _, t in st if t is not None and t.get("target") is not None), None)
+    i = min(med, key=lambda r: abs(r[1] - tgt))[0] if tgt is not None else med[0][0]
     return steps[i]
 
 
@@ -394,7 +283,7 @@ def acp_overall_figure(secs, labels, band, k="avg", fig=None):
     ants = sorted({a for v in cells.values() for a, _, _ in v})
     colors = {a: SERIES[i % len(SERIES)] for i, a in enumerate(ants)}
     if fig is None:
-        fig = plt.figure(figsize=(5.2 * len(packets) + 1, 4.2 * len(pas) + 1.4), layout="constrained")
+        fig = new_figure(figsize=(5.2 * len(packets) + 1, 4.2 * len(pas) + 1.4), layout="constrained")
     fig.clear()
     axes = fig.subplots(len(pas), len(packets), sharex=True, sharey=True, squeeze=False)
     many, bad_any = len(secs) > 1, False
@@ -411,7 +300,7 @@ def acp_overall_figure(secs, labels, band, k="avg", fig=None):
             bt_limit(ax, first["m"][k], None)
             worst_all, tgts = [], set()
             for ant, freq, step in entries:
-                for (lab, t), style in zip(step, UNIT_STYLES):
+                for (lab, t), style in zip(step, UNIT_STYLES * len(step)):  # every unit (styles repeat)
                     if t is None:
                         continue
                     m = t["m"][k]
@@ -425,20 +314,22 @@ def acp_overall_figure(secs, labels, band, k="avg", fig=None):
                     else:
                         ax.plot([p[0] for p in pts], [p[1] for p in pts], color=colors[ant], ls=style, lw=1.6, zorder=3)
                     bad = [(x, y) for x, y, g in pts if g is not None and g < 0]
-                    if bad and t.get("judged", True):
+                    if bad and t.get("judged", True) and MARK_FAILS:
                         ax.scatter(*zip(*bad), s=60, facecolor="none", edgecolor=INK if crowd else RED, lw=1.4, zorder=4)
                         bad_any = True
                     w = worst(t, k)
                     if w is not None:
-                        worst_all.append((w, lab, ant))
+                        worst_all.append((w, lab, ant, t.get("judged", True)))
                     if t.get("target") is not None:
                         tgts.add(t["target"])
             freqs = "/".join(sorted({f"{f}" for _, f, _ in entries}))
             tg = f" · target {'/'.join(f'{v:g}' for v in sorted(tgts))} dBm" if tgts else ""
-            w, lab, ant = min(worst_all)
+            w, lab, ant, judged = min(worst_all)
+            hot = any(x[0] < 0 and x[3] for x in worst_all)  # red: a failure where the spec holds
             ax.set_title(f"{pa} · {packet} · {freqs} MHz{tg}\nworst margin {w:+.1f} dB"
-                         + (f" ({lab}, {ant})" if many or w < 0 else f" ({ant})"),
-                         fontsize=10, color=RED if w < 0 else INK)
+                         + (f" ({lab}, {ant})" if many or w < 0 else f" ({ant})")
+                         + (" · above target, not judged" if w < 0 and not judged else ""),
+                         fontsize=10, color=RED if hot else INK)
             ax.grid(True, axis="x")
             ax.xaxis.set_major_locator(MultipleLocator(4))
             if r == len(pas) - 1:
@@ -491,7 +382,7 @@ def sem_margin_figure(name, setting, step, k="avg", fig=None, ylim=None, index=N
     if not every:
         return None
     if fig is None:
-        fig = plt.figure(figsize=(12, 6.5), layout="constrained")
+        fig = new_figure(figsize=(12, 6.5), layout="constrained")
     fig.clear()
     ax = fig.subplots()
     freqs = sorted({t["freq"] for t in every}, key=lambda f: f or 0)
@@ -526,10 +417,10 @@ def sem_margin_figure(name, setting, step, k="avg", fig=None, ylim=None, index=N
             ax.plot(*zip(*pts), color=colors[t["freq"]], ls=style, lw=2, marker="o", ms=7, mec="white", mew=0.8,
                     zorder=3, label=(f"{label} · " if many else "") + f"{t['freq']:g} MHz · {t['power']:.1f} dBm")
             (bad if t.get("judged", True) else info).extend((x, g) for x, g in pts if g < 0)
-    if bad:
+    if bad and MARK_FAILS:
         ax.scatter(*zip(*bad), s=150, facecolor="none", edgecolor=INK if len(step) >= CROWD else RED, lw=1.8,
                    zorder=4, label="Below the limit")
-    if info:
+    if info and MARK_FAILS:
         ax.scatter(*zip(*info), s=150, facecolor="none", edgecolor="#9a9a9a", lw=1.8, zorder=4,
                    label="Below the limit, not judged" + (" (no target set)" if None in {t.get("target") for t in every}
                                                           else f" (above target + {rf_plot.POWER_TOL:g} dB)"))
@@ -581,7 +472,7 @@ def tx_power_figure(kind, name, tests, fig=None):
     if not tests:
         return None
     if fig is None:
-        fig = plt.figure(figsize=(12, 6.5), layout="constrained")
+        fig = new_figure(figsize=(12, 6.5), layout="constrained")
     fig.clear()
     ax = fig.subplots()
     lines = {}
@@ -668,6 +559,7 @@ def evm_draw(ax, kind, units, colors=None, bad_styles=None, labels=True):
             rings += [(p[0], p[1]) for p in pts if p[2]]
     if crowd and labels:
         crowd_legend(ax, n_ok, unjudged=any(not t.get("judged", True) for t in every))
+    rings = rings if MARK_FAILS else []
     if rings:
         ax.scatter(*zip(*rings), s=110 if labels else 70, facecolor="none", edgecolor=INK if crowd else RED,
                    lw=1.6 if labels else 1.3, zorder=4, label="Over the limit" if labels else None)
@@ -725,7 +617,7 @@ def evm_power_figure(kind, name, units, fig=None):
     if not any(ts for _, ts in units):
         return None
     if fig is None:
-        fig = plt.figure(figsize=(12, 6.5), layout="constrained")
+        fig = new_figure(figsize=(12, 6.5), layout="constrained")
     fig.clear()
     ax = fig.subplots()
     info = evm_draw(ax, kind, units)
@@ -807,7 +699,7 @@ def evm_overall_figure(kind, secs, labels, band, fig=None, resize=True, metric="
     pw = 6.2 if ncol <= 3 else 5.2
     size = (max(pw * ncol + 1, 10), 4.4 * nrow + 1.6)
     if fig is None:
-        fig = plt.figure(figsize=size, layout="constrained")
+        fig = new_figure(figsize=size, layout="constrained")
     fig.clear()
     if resize:  # (not in the GUI, whose canvas sets the size)
         fig.set_size_inches(*size)
@@ -902,7 +794,6 @@ PA_ORDER = {"ePA": 0, "iPA": 1, "HIGH": 0, "MID": 1, "LOW": 2}
 LEVEL_NAMES = {"bt": ("PA_mode", "ANT", "Rate", "Frequency(MHz)", "Backoff_dB"),
                "wifi": ("PA_mode", "Rate", "ANT", "Frequency(MHz)", "Gain_index"),
                "rx": ("Core_type", "ANT", "Rate", "Frequency(MHz)", "Power(dBm)")}
-LIMIT_RED = "#dc3c3d"
 
 
 def bands(files):
@@ -982,26 +873,17 @@ def category_axis(bottom, keys, names, width, skip_outer=False):
     return [(d, s0) for d, s0, _, _ in spans if d <= (3 if skip_outer else 2) and s0]
 
 
-METRICS = {
-    "power": {"value": "power", "title": "Tx Power Sweep", "ylabel": "Power (dBm)", "delta": "Δ (dB)"},
-    "evm": {"value": "evm", "title": "Tx EVM Sweep", "delta": "Δ"},
-}
-
-
 OUTLIER_DB = 3.0  # Tx power overview, from CROWD units: a unit this far from the median stands out
 
 
-def sweep_figure(kind, files, fig=None, band=None, metric="power"):
-    """Every Tx sweep end to end on one category axis, like the Excel pivot charts in the RF reports:
+def sweep_figure(kind, files, fig=None, band=None):
+    """Tx power of every sweep end to end on one category axis, like the Excel pivot charts in the RF reports:
     BT    Backoff > Frequency > Rate > ANT > PA_mode
     Wi-Fi Gain_index > Frequency > ANT > Rate > PA_mode  (innermost first).
     files: [(label, tests)], one line per file (unit), matched on all five levels.
     band: '2G', '5G' or '6G' to keep only that band; None keeps all.
-    metric: 'power' or 'evm' (EVM with its limit per rate as a dashed red step).
     """
-    m = METRICS[metric]
-    val = m["value"]
-    use = lambda t: (t.get(val) is not None and t["sweep"] is not None
+    use = lambda t: (t.get("power") is not None and t["sweep"] is not None
                      and (band is None or t.get("band") == band))
     order = lambda t: int(t["id"]) if str(t["id"]).isdigit() else 0
     items = [(t["pv"], t["sweep"]) for _, tests in files for t in sorted(tests, key=order) if use(t)]
@@ -1010,115 +892,50 @@ def sweep_figure(kind, files, fig=None, band=None, metric="power"):
     keys = pivot_keys(items, inner_desc=(kind == "wifi"), pa_first=True)
     index = {k: i for i, k in enumerate(keys)}
     n = len(keys)
-    series, limit, at_target, at_target_by = [], [math.nan] * n, [], []
-    sources, unit = set(), ""
+    series = []
     for label, tests in files:
         ys = [math.nan] * n
-        nearest = {}  # block -> test whose power is nearest the target power
         for t in tests:
             k = t["pv"] + (t["sweep"],) if use(t) else None
             if k in index:
-                ys[index[k]] = t[val]
-                if metric == "evm" and t.get("evm_limit") is not None:
-                    limit[index[k]] = t["evm_limit"]
-                    sources.add(t.get("evm_source", ""))
-                unit = t.get("evm_unit", "")
-                if t.get("target") is not None and t["power"] is not None:
-                    gap = abs(t["power"] - t["target"])
-                    if gap < nearest.get(t["pv"], (math.inf, None))[0]:
-                        nearest[t["pv"]] = (gap, index[k])
+                ys[index[k]] = t["power"]
         series.append((label, ys))
-        mine = [(i, ys[i]) for gap, i in nearest.values() if gap <= 1.5]
-        at_target += mine
-        at_target_by.append((label, mine))
 
     width = min(22.0, max(10.0, 4 + 0.055 * n))
     if fig is None:
-        fig = plt.figure(figsize=(width, 8 if len(files) == 2 else 7), layout="constrained")
+        fig = new_figure(figsize=(width, 8 if len(files) == 2 else 7), layout="constrained")
     fig.clear()
-    ax, dax = fig.subplots(), None  # one panel: the units' lines read better without a Δ panel
+    ax = fig.subplots()
     xs = range(n)
-    crowd = len(files) >= CROWD
-    if crowd:
-        # Every unit green; red over it on the blocks where it stands out: power more than OUTLIER_DB from
-        # the median of the units (a dead or weak chain), EVM over the limit at target power.
-        if metric == "power":
-            med = [statistics.median(v) if v else math.nan
-                   for v in ([ys[i] for _, ys in series if not math.isnan(ys[i])] for i in range(n))]
-            bad = {lab: {keys[i][:4] for i, y in enumerate(ys) if abs(y - med[i]) > OUTLIER_DB}
-                   for lab, ys in series}
-            why = f"more than {OUTLIER_DB:g} dB from the median of the units"
-        else:
-            over_at = {lab: [i for i, y in pts if not math.isnan(limit[i]) and y > limit[i]] for lab, pts in at_target_by}
-            bad = {lab: {keys[i][:4] for i in v} for lab, v in over_at.items()}
-            why = "over the limit at target power"
+    if len(files) >= CROWD:
+        # Every unit green; red over it on the blocks where its power is more than OUTLIER_DB from
+        # the median of the units (a dead or weak chain).
+        med = [statistics.median(v) if v else math.nan
+               for v in ([ys[i] for _, ys in series if not math.isnan(ys[i])] for i in range(n))]
+        bad = {lab: {keys[i][:4] for i, y in enumerate(ys) if abs(y - med[i]) > OUTLIER_DB}
+               for lab, ys in series}
         styles = iter(UNIT_STYLES * 5)
         for label, ys in series:
             crowd_line(ax, xs, ys, False)
             if bad[label]:
                 red = [y if keys[i][:4] in bad[label] else math.nan for i, y in enumerate(ys)]
-                crowd_line(ax, xs, red, True, label=f"{label} ({why})", style=next(styles), markers=False)
+                crowd_line(ax, xs, red, True, label=f"{label} (more than {OUTLIER_DB:g} dB from the median "
+                           "of the units)", style=next(styles), markers=False)
         n_ok = sum(not v for v in bad.values())
         if n_ok:
-            ax.plot([], [], color=CROWD_PASS, lw=1.5, label=f"{n_ok} unit{'s' * (n_ok > 1)} in line with the others"
-                    if metric == "power" else f"{n_ok} unit{'s' * (n_ok > 1)} within the limit at target")
-    for (label, ys), color in zip([] if crowd else series, SERIES):
-        ax.plot(xs, ys, color=color, lw=2.25, label=label, solid_joinstyle="round")
-    if metric == "evm":
-        if any(not math.isnan(v) for v in limit):
-            ax.plot(xs, limit, color=LIMIT_RED, lw=1.6, ls=(0, (5, 3)), drawstyle="steps-mid",
-                    label="Limit (" + " / ".join(sorted(s for s in sources if s)) + ")")
-        # The limit holds at the target power; at full power EVM rises from compression by design.
-        if at_target:
-            ax.scatter(*zip(*at_target), s=26 if not crowd else 14, color=INK, zorder=5, label="At target power")
-            over = [(i, y) for i, y in at_target if not math.isnan(limit[i]) and y > limit[i]]
-            if over:
-                ax.scatter(*zip(*over), s=90, facecolors="none", edgecolors=INK if crowd else LIMIT_RED, lw=1.8, zorder=6,
-                           label=f"Over limit at target ({len(over)})")
-        else:
-            ax.text(0.005, 0.98, "No target power in the file: the limit is for reference (it holds at "
-                                 "the target power, not across the whole sweep)",
-                    transform=ax.transAxes, ha="left", va="top", fontsize=8.5, color=INK2)
-        data = [y for _, ys in series for y in ys if not math.isnan(y)]
-        lo, hi = min(data), max(data)
-        near = [v for v in limit if not math.isnan(v) and lo - 5 <= v <= hi + 5]
-        lo, hi = min([lo] + near), max([hi] + near)
-        pad = (hi - lo) * 0.06 or 1
-        ax.set_ylim(lo - pad, hi + pad)
-        ax.set_ylabel(f"EVM ({unit})" if unit else "EVM")
+            ax.plot([], [], color=CROWD_PASS, lw=1.5, label=f"{n_ok} unit{'s' * (n_ok > 1)} in line with the others")
     else:
-        ax.set_ylabel(m["ylabel"])
+        for (label, ys), color in zip(series, SERIES):
+            ax.plot(xs, ys, color=color, lw=2.25, label=label, solid_joinstyle="round")
+    ax.set_ylabel("Power (dBm)")
     ax.set_xlim(-0.5, n - 0.5)
-    names = LEVEL_NAMES[kind]
     what = "BT" if kind == "bt" else "WiFi"
-    fig.suptitle(f"{what} {band + ' ' if band else ''}{m['title']}", fontsize=14, fontweight="bold")
+    fig.suptitle(f"{what} {band + ' ' if band else ''}Tx Power Sweep", fontsize=14, fontweight="bold")
     fig.legend(*ax.get_legend_handles_labels(), loc="outside lower center", ncol=4, fontsize=10, frameon=False)
-
-    bottom = dax or ax
-    if dax is not None:
-        (la, a), (lb, b) = series
-        d = [y - x for x, y in zip(a, b)]
-        good = [(abs(v), i) for i, v in enumerate(d) if not math.isnan(v)]
-        dax.axhline(0, color=INK2, lw=0.8)
-        dax.bar(xs, d, width=1.0, color=SERIES[2], linewidth=0)
-        dax.set_ylabel(f"Δ ({unit or 'dB'})" if metric == "evm" else m["delta"])
-        if good:
-            mx, i = max(good)
-            lim = max(1.0, math.ceil(mx * 1.15 * 2) / 2)
-            dax.set_ylim(-lim, lim)
-            where = " · ".join(str(v) for v in keys[i][:4]) + f" · {names[4]} {keys[i][4]:g}"
-            dax.set_title(f"{lb} − {la}: max |Δ| {mx:.2f}  ({where}),  mean |Δ| "
-                          f"{sum(v for v, _ in good) / len(good):.2f}", loc="left", fontsize=9.5,
-                          fontweight="normal", color=INK2)
-        ax.tick_params(labelbottom=False)
-    for a in (ax, dax):
-        if a is not None:
-            a.set_xticks([])
-            a.grid(False, axis="x")
-    for d, s0 in category_axis(bottom, keys, names, width):
-        for a in (ax, dax):
-            if a is not None:
-                a.axvline(s0 - 0.5, color="#cfcfcc" if d == 1 else GRID, lw=1.2 if d == 1 else 1, zorder=0)
+    ax.set_xticks([])
+    ax.grid(False, axis="x")
+    for d, s0 in category_axis(ax, keys, LEVEL_NAMES[kind], width):
+        ax.axvline(s0 - 0.5, color="#cfcfcc" if d == 1 else GRID, lw=1.2 if d == 1 else 1, zorder=0)
     return fig
 
 
@@ -1151,7 +968,7 @@ def rx_figure(files, fig=None, title="Rx PER Sweep", sweeps_only=True):
 
     width = min(22.0, max(10.0, 4 + 0.055 * n))
     if fig is None:
-        fig = plt.figure(figsize=(width, 7), layout="constrained")
+        fig = new_figure(figsize=(width, 7), layout="constrained")
     fig.clear()
     ax = fig.subplots()
     xs = range(n)
@@ -1178,13 +995,13 @@ def rx_figure(files, fig=None, title="Rx PER Sweep", sweeps_only=True):
         if not at:
             continue
         i0 = at[0]
-        ax.plot([i0, i0, idx[-1]], [100, rf_plot.PER_LIMIT, rf_plot.PER_LIMIT], color=INK if crowd else LIMIT_RED, lw=1.6,
+        ax.plot([i0, i0, idx[-1]], [100, rf_plot.PER_LIMIT, rf_plot.PER_LIMIT], color=INK if crowd else RED, lw=1.6,
                 ls=(0, (5, 3)), label="Limit (PER 10 % at spec)" if first_lim else None)
         first_lim = False
         for _, ys in series:
             over += [(i, ys[i]) for i in at if not math.isnan(ys[i]) and ys[i] > rf_plot.PER_LIMIT]
-    if over:
-        ax.scatter(*zip(*over), s=60, facecolors="none", edgecolors=INK if crowd else LIMIT_RED, lw=1.6, zorder=5,
+    if over and MARK_FAILS:
+        ax.scatter(*zip(*over), s=60, facecolors="none", edgecolors=INK if crowd else RED, lw=1.6, zorder=5,
                    label=f"Over limit ({len(over)})")
     ax.set_xlim(-0.5, n - 0.5)
     ax.set_ylim(-3, 103)
@@ -1239,7 +1056,6 @@ def save_tree(sections, root, k="avg", dpi=150, progress=None, tick=None):
             Rx PER/
     Returns the saved paths. progress(text) is called before each master folder, tick(n saved) after each file.
     Uses plain Figure objects (no pyplot), so it can run in a worker thread."""
-    from matplotlib.figure import Figure
     saved = []
 
     def save(fig, path):
@@ -1252,7 +1068,7 @@ def save_tree(sections, root, k="avg", dpi=150, progress=None, tick=None):
             tick(len(saved))
 
     def new(size=(12, 6.5)):
-        return Figure(figsize=size, layout="constrained")
+        return new_figure(size, layout="constrained")
 
     by_test = {}
     for sec in sections:
@@ -1289,7 +1105,7 @@ def save_tree(sections, root, k="avg", dpi=150, progress=None, tick=None):
                 save(evm_power_figure(kind, name, units, fig=new()),
                      folder("evm") / (slug(packet) if packet else "") / f"{slug(key[1])}.png")
         for band in bands(files):
-            save(sweep_figure(kind, files, fig=new((14, 8)), band=band, metric="power"),
+            save(sweep_figure(kind, files, fig=new((14, 8)), band=band),
                  folder("power") / f"Overview_{band}.png")
             # Every EVM chart of the band in one figure (rate x antenna), against measured power.
             save(evm_overall_figure(kind, secs, labels, band, fig=new((12, 8))), folder("evm") / f"Overall_{band}.png")
@@ -1333,6 +1149,7 @@ def main():
     ap.add_argument("-o", "--outdir", type=Path, default=here / "plots")
     ap.add_argument("--metric", choices=("avg", "max"), default="avg", help="max = worst packet")
     ap.add_argument("--dpi", type=int, default=150)
+    ap.add_argument("--identify-failure", action="store_true", help="ring the points over the limit")
     ap.add_argument("--spec", choices=("iqfact", "file"), default="iqfact", help="BT ACP limits")
     args = ap.parse_args()
     matplotlib.use("Agg")
@@ -1344,6 +1161,8 @@ def main():
     print("Reading...")
     sections = rf_plot.load(files)
     rf_plot.use_acp_spec(sections, args.spec)
+    global MARK_FAILS
+    MARK_FAILS = args.identify_failure
     saved = save_tree(sections, args.outdir, args.metric, args.dpi, progress=lambda m: print(f"  -> {m}"))
     if not saved:
         sys.exit("Nothing to plot.")
