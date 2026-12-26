@@ -51,6 +51,7 @@ class PresetView:
         "Overview: Tx power": (ALL_SWEEP, "Tx power"),
         "Overview: EVM": (ALL_SWEEP, "EVM"),
         "Overview: SEM margin (Wi-Fi)": (ALL_SWEEP, "SEM margin (Wi-Fi)"),
+        "Overview: Freq offset": (ALL_SWEEP, "Freq offset"),
     }
 
     def __init__(self, root, parent):
@@ -132,9 +133,9 @@ class PresetView:
         return "max" if self.reading.get() == "Worst packet" else "avg"
 
     def metric_key(self):
-        """'power', 'evm' or 'sem' from the Sweep of box."""
+        """'power', 'evm', 'sem' or 'fo' from the Chart box."""
         m = self.metric.get()
-        return "evm" if m == "EVM" else "sem" if m.startswith("SEM") else "power"
+        return "evm" if m == "EVM" else "sem" if m.startswith("SEM") else "fo" if m == "Freq offset" else "power"
 
     def pick_chart(self):
         self.view.set(self.CHARTS[self.chart.get()][0])
@@ -329,7 +330,10 @@ class PresetView:
                     self.message(f"No {what} in {band}" + (" (BR 1DH5 has no DEVM)." if sec["kind"] == "bt" else "."))
                     return
             else:
-                rf_plot_mpl.sweep_figure(sec["kind"], files, fig=self.fig, band=band)
+                if not rf_plot_mpl.sweep_figure(sec["kind"], files, fig=self.fig, band=band, metric=metric):
+                    self.message(f"No {'frequency offset' if metric == 'fo' else 'Tx power'} data"
+                                 + (f" in {band}." if band else "."))
+                    return
         elif ts and ((self.view.get() == self.TX and self.metric.get() == "EVM") or
                      (evm_rate and self.view.get() == self.ONE)):
             tx, packet = ts[0]["tx"], ts[0].get("packet") if sec["kind"] == "bt" else None

@@ -173,6 +173,12 @@ def use_acp_spec(sections, which="iqfact"):
                     m["limit"], m["margin"] = m[f"limit_{which}"], m[f"margin_{which}"]
 
 
+# Tx frequency offset limits, from the IQfact log (WM2305).
+# BT: BR FREQ_OFFSET_HEADER and EDR/HDR OMEGA_I, +/- kHz: 75 in 2.4 GHz, 150 in 5/6 GHz.
+BT_FO_LIMIT = {"2G": 75.0, "5G": 150.0, "6G": 150.0}
+# Wi-Fi FREQ_ERROR_AVG_ALL (ppm), every band: the factory window around the CFO calibration.
+WIFI_FO_LIMIT = (-10.0, -2.0)
+
 # Tx EVM limits.
 # BT EDR/HDR, DEVM RMS (%), from the IQfact log: 4 % in 2.4 GHz, 8 % in 5/6 GHz; peak 18 %.
 BT_EVM_LIMIT = {"2G": 4.0, "5G": 8.0, "6G": 8.0}
@@ -278,6 +284,16 @@ def target_power(rows):
     return None
 
 
+def khz(text):
+    v = num(text)
+    return None if v is None else round(v / 1e3, 3)
+
+
+def ppm(hz, mhz):
+    v, f = num(hz), num(mhz)
+    return None if v is None or not f else round(v / f, 3)
+
+
 def add(a, b, digits=2):
     return None if a is None or b is None else round(a + b, digits)
 
@@ -340,6 +356,10 @@ def build_bt(tests):
             "evm": num(first(rows, "evm_aver_aver-%")), "evm_pk": num(first(rows, "evm_peak_aver-%")),
             "evm_unit": "%", "evm_limit": BT_EVM_LIMIT.get(band_of(cfg("band"), cfg("frequency-MHz"))),
             "evm_source": "IQfact", "packet": cfg("packet_type"),
+            # Frequency offset (kHz), as IQfact judges it: BR its initial offset, EDR/HDR omega i.
+            "fo": khz(first(rows, "initial_frequency_offset_aver-Hz" if cfg("protocol") == "BR" else "omega_i_aver-Hz")),
+            "fo_limit": (-BT_FO_LIMIT.get(band_of(cfg("band"), cfg("frequency-MHz")), 150.0),
+                         BT_FO_LIMIT.get(band_of(cfg("band"), cfg("frequency-MHz")), 150.0)),
             "pv": ("ePA" if cfg("high_power") == "1" else "iPA", first(rows, "meas-antenna"),
                    cfg("packet_type"), cfg("frequency-MHz")),
         }
@@ -438,6 +458,8 @@ def build_wifi(tests):
             "evm": num(first(rows, "evm_aver-dB")), "evm_pk": num(first(rows, "evm_max-dB")), "evm_unit": "dB",
             **wifi_evm_limit(cfg("standard"), cfg("mcs")),
             "role": wifi_role(cfg("standard"), cfg("mcs"), rate),
+            # Frequency error in ppm (Hz / MHz), as IQfact FREQ_ERROR_AVG_ALL.
+            "fo": ppm(first(rows, "frequency_error_aver-Hz"), cfg("frequency-MHz")), "fo_limit": WIFI_FO_LIMIT,
             "pv": (cfg("fem_pa_mode") or "-", phy_rate(cfg("standard"), cfg("bandwidth-MHz"), cfg("mcs"), rate),
                    first(rows, "meas-antenna"), cfg("frequency-MHz")),
         }
