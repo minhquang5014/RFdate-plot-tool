@@ -93,6 +93,34 @@ def verdict(test, k):
     return f"{'FAIL' if w < 0 else 'PASS'}, {what} {w:+.2f} dB"
 
 
+def shared_limit(ax, tests, k, label="Limit"):
+    """One IQfact limit for every unit of a BT ACP chart. Offsets whose limit is in dBm are the same
+    for every unit and drawn as one line. Offsets judged in dBc (3DH5 +-1 MHz, 8DH5 +-3 MHz) sit
+    relative to each unit's own in-band power: no line there, the legend names the rule (each
+    unit's margin is still read on it, like IQfact)."""
+    per = [dict(zip(t["m"][k]["x"], t["m"][k]["limit"])) for t in tests]
+    xs = sorted({x for d in per for x in d if x is not None})
+    if len(tests) == 1:
+        bt_limit(ax, tests[0]["m"][k], label)
+        return
+    line, rel = [], []
+    for x in xs:
+        vals = [d.get(x) for d in per]
+        if None in vals or max(vals) - min(vals) <= 0.05:
+            line.append(vals[0] if None not in vals else None)
+        else:
+            line.append(None)
+            rel.append((x, max(vals)))
+    bt_limit(ax, {"x": xs, "limit": line}, label)
+    if not rel:
+        return
+    r = rf_plot.bt_acp_rule(tests[0].get("packet"), rel[0][0])
+    rule = f"≤ {r[1]:g} dBc" if r and r[0] == "dBc" else "relative limit"
+    offs = sorted({abs(x) for x, _ in rel})
+    ax.plot([], [], ls="", label=f"±{'/'.join(f'{o:g}' for o in offs)} MHz: {rule} of each unit's own in-band "
+                                 "power (no single dBm line)")
+
+
 def bt_limit(ax, m, label):
     """Limit as flat 1 MHz steps, broken where the file gives no limit."""
     xs, ys = [], []
@@ -144,8 +172,7 @@ def acp_power_figure(name, step, k="avg", fig=None, ylim=None, index=None):
     if not shown:
         return None
     many = len(step) > 1
-    ref = shown[0][1]["m"][k]
-    bt_limit(ax, ref, "Limit")
+    shared_limit(ax, [t for _, t in shown], k)
     if len(step) >= CROWD:
         return _acp_crowd(ax, name, step, shown, k, ylim, index)
     colors = SERIES if many else [BLUE]
@@ -169,15 +196,6 @@ def acp_power_figure(name, step, k="avg", fig=None, ylim=None, index=None):
                        zorder=4, label=None if (fail_lab if judged else info_lab) else
                        ("Over the limit" if judged else "Over the limit above target (not judged)"))
             fail_lab, info_lab = (True, info_lab) if judged else (fail_lab, True)
-        # A dBc limit follows each unit's own in-band power: draw the others' where they differ.
-        if t is not shown[0][1]:
-            diff = any(a is not None and b is not None and abs(a - b) > 0.5 for a, b in zip(m["limit"], ref["limit"]))
-            if diff:
-                xs, ys = [], []
-                for x, lim in zip(m["x"], m["limit"]):
-                    xs += [x - 0.5, x + 0.5]
-                    ys += [math.nan if lim is None else lim] * 2
-                ax.plot(xs, ys, color=color, lw=1.2, ls=(0, (3, 2)), zorder=2, label=f"Limit for {label} (dBc rule)")
     style_offset_axis(ax, "bt")
     ax.set_ylabel("ACP in 1 MHz (dBm)")
     if ylim:
